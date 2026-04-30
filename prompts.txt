@@ -1,0 +1,41 @@
+prompt 1:
+
+now here is what we need to do. 
+we need to make use of the database, sentinel_ops_db, here we have various schemas and tables, but one of them is somewhat integrated dynamic table. we might want to make use of it. 
+
+our task is to do anomaly detection. and to do this, we'll make use of snowflake notebook, to create an ML model for anomaly detection and then store it in model registry. then we'll  make use of feature store as well. 
+
+then we'll create an app in streamlit that will monitor this manufacturing unit and raise alret in case of any anomaly detected. 
+
+its a huge project, but first things first. validate the data that i have generated so far, I have a feeling that the data generated using batch generation is not that good. so, you might want to recreate the complete database again and do things in your style. 
+
+do one thing, recreate the database again using "setup.sql", add more tables and schemas, make it more extensive. then regenerate the whole data again using batch generation, and keeping in mind that the timestamp should also get generated, becasue in batch generation its coming as invalid right now. i have 3 warehouses, one is 6XL so we can do things quickly
+
+
+prompt 2:
+
+perfect, the worksheet SentinelOpsAI is now git integrated. letd make use of the script "coco_development.sql" from here on to proceed. 
+
+lets start creating the notebook, and start an extensive eda and thereafter create features that we will store in feature store and also, create model for anomaly detection. we will create our own model that we will save in model registry.
+
+prompt 3:
+
+analyse the database SentinelOpsDb, and check for all the tables. then go through this notebook as well. now the thing is, I want to create a new notebook, similar to this one, where i want to use LSTM autoencoder for anomaly detection. 
+
+prompt 4: 
+
+lets create a snowflake dashboard to showcase all the tiles with anomaly detection and find out the if it can give good results.
+
+prompt 5:
+
+okay, this dasboard is not giving me good results. lets remove the dashboard idea, and lets switch to a streamlit app that will show all these dashboards the way we want them.  we can make use of the dashboard schema that we have.
+
+
+prompt 6: 
+
+now in this app, for the anomalies alert that comes, i need a consolidated email to be sent to the user everyday to get the updates
+
+prompt 7: 
+
+the first chart is showing anomalies in a cumulative manner, which is not looking good, instead lets have a line chart that will show anomaly detected across the time frame
+

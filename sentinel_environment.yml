@@ -1,0 +1,6 @@
+name: sentinel_dashboard_env
+channels:
+  - snowflake
+dependencies:
+  - plotly
+  - pandas

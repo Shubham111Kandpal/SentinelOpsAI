@@ -1,0 +1,8 @@
+name: app_environment
+channels:
+  - snowflake
+dependencies:
+  - matplotlib=*
+  - scikit-learn=*
+  - seaborn=*
+  - snowflake-ml-python=*

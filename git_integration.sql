@@ -1,0 +1,8 @@
+USE ROLE ACCOUNTADMIN;
+
+CREATE OR REPLACE API INTEGRATION SENTINEL_GIT_INTEGRATION
+  API_PROVIDER = git_https_api
+  API_ALLOWED_PREFIXES = ('https://github.com')
+  API_USER_AUTHENTICATION = (TYPE = SNOWFLAKE_GITHUB_APP)
+  ENABLED = TRUE
+  COMMENT = 'Git integration for SentinelOps manufacturing monitoring project';

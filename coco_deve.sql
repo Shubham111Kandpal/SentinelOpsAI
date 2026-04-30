@@ -1,0 +1,501 @@
+-- =====================================================================================
+-- SENTINEL OPS: REAL-TIME ANOMALY DETECTION DASHBOARD
+-- Model: SENTINEL_IF_ANOMALY_DETECTOR (Isolation Forest) — 200 trees, 5% contamination
+-- Batch: 1000 records/minute via Snowflake Task
+-- =====================================================================================
+
+-- =============================================================================
+-- SECTION 1: INFRASTRUCTURE (Tables, Procedure, Task)
+-- =============================================================================
+
+CREATE SCHEMA IF NOT EXISTS SENTINEL_OPS_DB.DASHBOARD_OPS;
+
+CREATE OR REPLACE TABLE SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_RESULTS (
+    BATCH_ID VARCHAR,
+    BATCH_TIMESTAMP TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP(),
+    TS TIMESTAMP_NTZ,
+    MACHINE_ID VARCHAR,
+    MACHINE_TYPE VARCHAR,
+    LOCATION_ZONE VARCHAR,
+    CRITICALITY VARCHAR,
+    RMS_VELOCITY FLOAT,
+    SPINDLE_TEMP FLOAT,
+    BEARING_TEMP FLOAT,
+    CURRENT_DRAW_AMPS FLOAT,
+    SYSTEM_PRESSURE_BAR FLOAT,
+    SPINDLE_RPM FLOAT,
+    SPINDLE_LOAD_PCT FLOAT,
+    TOOL_WEAR_INDEX FLOAT,
+    HEALTH_SCORE FLOAT,
+    ANOMALY_SCORE FLOAT,
+    IS_ANOMALY BOOLEAN,
+    ANOMALY_LABEL NUMBER
+);
+
+CREATE OR REPLACE TABLE SENTINEL_OPS_DB.DASHBOARD_OPS.BATCH_TRACKING (
+    BATCH_ID VARCHAR,
+    BATCH_TIMESTAMP TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP(),
+    RECORDS_PROCESSED NUMBER,
+    ANOMALIES_FOUND NUMBER,
+    ANOMALY_RATE FLOAT,
+    STATUS VARCHAR,
+    PROCESSING_TIME_MS NUMBER
+);
+
+CREATE OR REPLACE PROCEDURE SENTINEL_OPS_DB.DASHBOARD_OPS.RUN_ANOMALY_BATCH()
+RETURNS VARCHAR
+LANGUAGE SQL
+EXECUTE AS CALLER
+AS
+$$
+DECLARE
+    v_batch_id VARCHAR;
+    v_start_time TIMESTAMP_NTZ;
+    v_records NUMBER;
+    v_anomalies NUMBER;
+    v_offset NUMBER;
+    v_total_rows NUMBER;
+    v_rate FLOAT;
+BEGIN
+    v_batch_id := 'BATCH_' || TO_CHAR(CURRENT_TIMESTAMP(), 'YYYYMMDD_HH24MISS_FF3');
+    v_start_time := CURRENT_TIMESTAMP();
+
+    SELECT COUNT(*) INTO v_total_rows FROM SENTINEL_OPS_DB.FEATURE_STORE.MACHINE_FEATURES;
+
+    SELECT COALESCE(SUM(RECORDS_PROCESSED), 0) INTO v_offset
+    FROM SENTINEL_OPS_DB.DASHBOARD_OPS.BATCH_TRACKING
+    WHERE STATUS = 'SUCCESS';
+
+    IF (v_offset >= v_total_rows) THEN
+        v_offset := 0;
+        DELETE FROM SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_RESULTS;
+        DELETE FROM SENTINEL_OPS_DB.DASHBOARD_OPS.BATCH_TRACKING;
+    END IF;
+
+    CREATE OR REPLACE TEMPORARY TABLE SENTINEL_OPS_DB.DASHBOARD_OPS._BATCH_STAGING AS
+    SELECT
+        :v_batch_id AS BATCH_ID,
+        CURRENT_TIMESTAMP() AS BATCH_TIMESTAMP,
+        F.TS, F.MACHINE_ID, F.MACHINE_TYPE, F.LOCATION_ZONE, F.CRITICALITY,
+        F.RMS_VELOCITY, F.SPINDLE_TEMP, F.BEARING_TEMP, F.CURRENT_DRAW_AMPS,
+        F.SYSTEM_PRESSURE_BAR, F.SPINDLE_RPM, F.SPINDLE_LOAD_PCT, F.TOOL_WEAR_INDEX,
+        F.HEALTH_SCORE,
+        MODEL(SENTINEL_OPS_DB.ML_REGISTRY.SENTINEL_IF_ANOMALY_DETECTOR, V1)!PREDICT(
+            F.RMS_VELOCITY, F.PEAK_FREQUENCY_HZ, F.CREST_FACTOR, F.KURTOSIS,
+            F.SPINDLE_TEMP, F.BEARING_TEMP, F.COOLANT_PRESSURE_PSI, F.THERMAL_GRADIENT,
+            F.CURRENT_DRAW_AMPS, F.ELEC_POWER_FACTOR, F.HARMONIC_DISTORTION_PCT, F.ENERGY_KWH,
+            F.SPINDLE_RPM, F.SPINDLE_LOAD_PCT, F.TOOL_WEAR_INDEX,
+            F.SYSTEM_PRESSURE_BAR, F.OIL_TEMP, F.FILTER_CONDITION_PCT,
+            F.RMS_VELOCITY_ROLL30, F.SPINDLE_TEMP_ROLL30, F.CURRENT_DRAW_ROLL30, F.PRESSURE_ROLL30,
+            F.RMS_VELOCITY_STD30, F.SPINDLE_TEMP_STD30,
+            F.RMS_DELTA_10, F.TEMP_DELTA_10, F.CURRENT_DELTA_10,
+            F.AMPS_PER_RPM, F.TEMP_DIFFERENTIAL, F.THERMAL_COOLANT_RATIO,
+            F.HEALTH_SCORE, F.HOUR_OF_DAY, F.DAY_OF_WEEK
+        ):output_feature_0::INT AS ANOMALY_LABEL
+    FROM (
+        SELECT * FROM SENTINEL_OPS_DB.FEATURE_STORE.MACHINE_FEATURES
+        ORDER BY TS, MACHINE_ID
+        LIMIT 1000 OFFSET :v_offset
+    ) F;
+
+    INSERT INTO SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_RESULTS
+        (BATCH_ID, BATCH_TIMESTAMP, TS, MACHINE_ID, MACHINE_TYPE, LOCATION_ZONE, CRITICALITY,
+         RMS_VELOCITY, SPINDLE_TEMP, BEARING_TEMP, CURRENT_DRAW_AMPS,
+         SYSTEM_PRESSURE_BAR, SPINDLE_RPM, SPINDLE_LOAD_PCT, TOOL_WEAR_INDEX,
+         HEALTH_SCORE, ANOMALY_SCORE, IS_ANOMALY, ANOMALY_LABEL)
+    SELECT
+        BATCH_ID, BATCH_TIMESTAMP, TS, MACHINE_ID, MACHINE_TYPE, LOCATION_ZONE, CRITICALITY,
+        RMS_VELOCITY, SPINDLE_TEMP, BEARING_TEMP, CURRENT_DRAW_AMPS,
+        SYSTEM_PRESSURE_BAR, SPINDLE_RPM, SPINDLE_LOAD_PCT, TOOL_WEAR_INDEX,
+        HEALTH_SCORE,
+        CASE WHEN ANOMALY_LABEL = -1 THEN -0.5 ELSE 0.1 END AS ANOMALY_SCORE,
+        CASE WHEN ANOMALY_LABEL = -1 THEN TRUE ELSE FALSE END AS IS_ANOMALY,
+        ANOMALY_LABEL
+    FROM SENTINEL_OPS_DB.DASHBOARD_OPS._BATCH_STAGING;
+
+    SELECT COUNT(*) INTO v_records FROM SENTINEL_OPS_DB.DASHBOARD_OPS._BATCH_STAGING;
+
+    SELECT COUNT(*) INTO v_anomalies
+    FROM SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_RESULTS
+    WHERE BATCH_ID = :v_batch_id AND IS_ANOMALY = TRUE;
+
+    v_rate := v_anomalies::FLOAT / v_records::FLOAT;
+
+    INSERT INTO SENTINEL_OPS_DB.DASHBOARD_OPS.BATCH_TRACKING
+        (BATCH_ID, RECORDS_PROCESSED, ANOMALIES_FOUND, ANOMALY_RATE, STATUS, PROCESSING_TIME_MS)
+    SELECT :v_batch_id, :v_records, :v_anomalies, :v_rate, 'SUCCESS',
+           DATEDIFF('MILLISECOND', :v_start_time, CURRENT_TIMESTAMP());
+
+    DROP TABLE IF EXISTS SENTINEL_OPS_DB.DASHBOARD_OPS._BATCH_STAGING;
+
+    RETURN 'Batch ' || :v_batch_id || ' complete: ' || :v_records || ' records, ' || :v_anomalies || ' anomalies detected';
+END;
+$$;
+
+CREATE OR REPLACE TASK SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_TASK
+    WAREHOUSE = COMPUTE_WH
+    SCHEDULE = '1 MINUTE'
+    COMMENT = 'Runs anomaly detection on 1000 records per minute using Isolation Forest model'
+AS
+    CALL SENTINEL_OPS_DB.DASHBOARD_OPS.RUN_ANOMALY_BATCH();
+
+ALTER TASK SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_TASK RESUME;
+
+
+-- =============================================================================
+-- SECTION 2: DASHBOARD VIEWS (Each view = one tile on the Snowsight dashboard)
+-- =============================================================================
+
+CREATE OR REPLACE VIEW SENTINEL_OPS_DB.DASHBOARD_OPS.V_REALTIME_KPI AS
+SELECT
+    COUNT(*) AS TOTAL_RECORDS_SCORED,
+    SUM(CASE WHEN IS_ANOMALY THEN 1 ELSE 0 END) AS TOTAL_ANOMALIES,
+    ROUND(SUM(CASE WHEN IS_ANOMALY THEN 1 ELSE 0 END)::FLOAT / COUNT(*) * 100, 2) AS OVERALL_ANOMALY_RATE_PCT,
+    COUNT(DISTINCT BATCH_ID) AS BATCHES_COMPLETED,
+    COUNT(DISTINCT MACHINE_ID) AS MACHINES_MONITORED,
+    (SELECT COUNT(DISTINCT MACHINE_ID) FROM SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_RESULTS WHERE IS_ANOMALY = TRUE) AS MACHINES_WITH_ANOMALIES,
+    ROUND(AVG(HEALTH_SCORE), 3) AS AVG_HEALTH_SCORE,
+    ROUND(MIN(HEALTH_SCORE), 3) AS MIN_HEALTH_SCORE,
+    MAX(BATCH_TIMESTAMP) AS LAST_BATCH_TIME
+FROM SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_RESULTS;
+
+CREATE OR REPLACE VIEW SENTINEL_OPS_DB.DASHBOARD_OPS.V_ANOMALY_TIMESERIES AS
+SELECT
+    TS,
+    MACHINE_ID,
+    HEALTH_SCORE,
+    ANOMALY_SCORE,
+    IS_ANOMALY,
+    CASE WHEN IS_ANOMALY THEN 'ANOMALY' ELSE 'NORMAL' END AS STATUS,
+    RMS_VELOCITY,
+    SPINDLE_TEMP,
+    CURRENT_DRAW_AMPS,
+    BATCH_ID
+FROM SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_RESULTS
+ORDER BY TS;
+
+CREATE OR REPLACE VIEW SENTINEL_OPS_DB.DASHBOARD_OPS.V_MACHINE_ANOMALY_SUMMARY AS
+SELECT
+    MACHINE_ID,
+    MACHINE_TYPE,
+    LOCATION_ZONE,
+    CRITICALITY,
+    COUNT(*) AS TOTAL_RECORDS,
+    SUM(CASE WHEN IS_ANOMALY THEN 1 ELSE 0 END) AS ANOMALY_COUNT,
+    ROUND(SUM(CASE WHEN IS_ANOMALY THEN 1 ELSE 0 END)::FLOAT / COUNT(*) * 100, 2) AS ANOMALY_RATE_PCT,
+    ROUND(AVG(HEALTH_SCORE), 3) AS AVG_HEALTH_SCORE,
+    ROUND(AVG(CASE WHEN IS_ANOMALY THEN HEALTH_SCORE END), 3) AS AVG_ANOMALY_HEALTH_SCORE
+FROM SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_RESULTS
+GROUP BY MACHINE_ID, MACHINE_TYPE, LOCATION_ZONE, CRITICALITY
+ORDER BY ANOMALY_COUNT DESC;
+
+CREATE OR REPLACE VIEW SENTINEL_OPS_DB.DASHBOARD_OPS.V_ANOMALY_ALERTS AS
+SELECT
+    TS AS ALERT_TIME,
+    MACHINE_ID,
+    MACHINE_TYPE,
+    LOCATION_ZONE,
+    CRITICALITY,
+    ROUND(HEALTH_SCORE, 3) AS HEALTH_SCORE,
+    ROUND(RMS_VELOCITY, 3) AS RMS_VELOCITY,
+    ROUND(SPINDLE_TEMP, 1) AS SPINDLE_TEMP,
+    ROUND(CURRENT_DRAW_AMPS, 1) AS CURRENT_DRAW_AMPS,
+    ROUND(SYSTEM_PRESSURE_BAR, 1) AS SYSTEM_PRESSURE_BAR,
+    BATCH_ID,
+    CASE
+        WHEN CRITICALITY = 'CRITICAL' THEN '🔴 CRITICAL ANOMALY'
+        WHEN CRITICALITY = 'HIGH' THEN '🟠 HIGH PRIORITY'
+        ELSE '🟡 ANOMALY DETECTED'
+    END AS ALERT_SEVERITY
+FROM SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_RESULTS
+WHERE IS_ANOMALY = TRUE
+ORDER BY TS DESC;
+
+CREATE OR REPLACE VIEW SENTINEL_OPS_DB.DASHBOARD_OPS.V_ANOMALY_BY_CRITICALITY AS
+SELECT
+    CRITICALITY,
+    SUM(CASE WHEN IS_ANOMALY THEN 1 ELSE 0 END) AS ANOMALY_COUNT,
+    COUNT(*) AS TOTAL_RECORDS,
+    ROUND(SUM(CASE WHEN IS_ANOMALY THEN 1 ELSE 0 END)::FLOAT / COUNT(*) * 100, 2) AS ANOMALY_RATE_PCT
+FROM SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_RESULTS
+GROUP BY CRITICALITY
+ORDER BY ANOMALY_COUNT DESC;
+
+CREATE OR REPLACE VIEW SENTINEL_OPS_DB.DASHBOARD_OPS.V_ZONE_MACHINE_HEATMAP AS
+SELECT
+    LOCATION_ZONE,
+    MACHINE_TYPE,
+    COUNT(*) AS TOTAL_RECORDS,
+    SUM(CASE WHEN IS_ANOMALY THEN 1 ELSE 0 END) AS ANOMALY_COUNT,
+    ROUND(SUM(CASE WHEN IS_ANOMALY THEN 1 ELSE 0 END)::FLOAT / COUNT(*) * 100, 2) AS ANOMALY_RATE_PCT
+FROM SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_RESULTS
+GROUP BY LOCATION_ZONE, MACHINE_TYPE
+ORDER BY ANOMALY_RATE_PCT DESC;
+
+CREATE OR REPLACE VIEW SENTINEL_OPS_DB.DASHBOARD_OPS.V_SENSOR_ANOMALY_COMPARISON AS
+SELECT
+    CASE WHEN IS_ANOMALY THEN 'ANOMALY' ELSE 'NORMAL' END AS STATUS,
+    ROUND(AVG(RMS_VELOCITY), 3) AS AVG_RMS_VELOCITY,
+    ROUND(AVG(SPINDLE_TEMP), 1) AS AVG_SPINDLE_TEMP,
+    ROUND(AVG(BEARING_TEMP), 1) AS AVG_BEARING_TEMP,
+    ROUND(AVG(CURRENT_DRAW_AMPS), 1) AS AVG_CURRENT_DRAW,
+    ROUND(AVG(SYSTEM_PRESSURE_BAR), 1) AS AVG_PRESSURE,
+    ROUND(AVG(SPINDLE_RPM), 0) AS AVG_SPINDLE_RPM,
+    ROUND(AVG(SPINDLE_LOAD_PCT), 1) AS AVG_SPINDLE_LOAD,
+    ROUND(AVG(TOOL_WEAR_INDEX), 1) AS AVG_TOOL_WEAR,
+    ROUND(AVG(HEALTH_SCORE), 3) AS AVG_HEALTH_SCORE,
+    COUNT(*) AS RECORD_COUNT
+FROM SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_RESULTS
+GROUP BY IS_ANOMALY;
+
+CREATE OR REPLACE VIEW SENTINEL_OPS_DB.DASHBOARD_OPS.V_ANOMALY_BY_HOUR AS
+SELECT
+    DATE_TRUNC('HOUR', TS) AS HOUR_BUCKET,
+    COUNT(*) AS TOTAL_RECORDS,
+    SUM(CASE WHEN IS_ANOMALY THEN 1 ELSE 0 END) AS ANOMALIES,
+    SUM(CASE WHEN NOT IS_ANOMALY THEN 1 ELSE 0 END) AS NORMAL,
+    ROUND(SUM(CASE WHEN IS_ANOMALY THEN 1 ELSE 0 END)::FLOAT / NULLIF(COUNT(*), 0) * 100, 2) AS ANOMALY_RATE_PCT,
+    ROUND(AVG(HEALTH_SCORE), 3) AS AVG_HEALTH_SCORE
+FROM SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_RESULTS
+GROUP BY DATE_TRUNC('HOUR', TS)
+ORDER BY HOUR_BUCKET;
+
+CREATE OR REPLACE VIEW SENTINEL_OPS_DB.DASHBOARD_OPS.V_BATCH_PROCESSING_TIMELINE AS
+SELECT
+    BATCH_TIMESTAMP,
+    BATCH_ID,
+    RECORDS_PROCESSED,
+    ANOMALIES_FOUND,
+    ROUND(ANOMALY_RATE * 100, 2) AS ANOMALY_RATE_PCT,
+    PROCESSING_TIME_MS
+FROM SENTINEL_OPS_DB.DASHBOARD_OPS.BATCH_TRACKING
+WHERE STATUS = 'SUCCESS'
+ORDER BY BATCH_TIMESTAMP;
+
+
+-- =============================================================================
+-- SECTION 3: DASHBOARD TILE QUERIES
+-- =============================================================================
+--
+-- HOW TO CREATE THE DASHBOARD:
+--   1. Go to Projects >> Dashboards >> + Dashboard >> Name: "Sentinel Anomaly Detection"
+--   2. For EACH tile below:
+--      a. Click  +  >> "New Tile from Worksheet"
+--      b. Paste the query, click Run
+--      c. Click "Chart" tab above results (THIS IS THE KEY STEP — it defaults to table!)
+--      d. Select the chart type specified in the tile header
+--      e. Configure axes as noted
+--      f. Click "Return to Sentinel Anomaly Detection"
+--   3. Drag tiles to arrange the layout
+--
+-- AVAILABLE CHART TYPES: Bar | Line | Scatterplot | Heat grid | Scorecard
+-- =============================================================================
+
+
+-- ┌──────────────────────────────────────────────────────────────────┐
+-- │ TILE 1: TOTAL ANOMALIES DETECTED                                │
+-- │ >> Chart type: SCORECARD                                        │
+-- │ >> Click Chart >> Scorecard >> Column: TOTAL_ANOMALIES           │
+-- └──────────────────────────────────────────────────────────────────┘
+SELECT
+    SUM(CASE WHEN IS_ANOMALY THEN 1 ELSE 0 END) AS TOTAL_ANOMALIES
+FROM SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_RESULTS;
+
+
+-- ┌──────────────────────────────────────────────────────────────────┐
+-- │ TILE 2: ANOMALY RATE %                                          │
+-- │ >> Chart type: SCORECARD                                        │
+-- │ >> Click Chart >> Scorecard >> Column: ANOMALY_RATE_PCT          │
+-- └──────────────────────────────────────────────────────────────────┘
+SELECT
+    ROUND(SUM(CASE WHEN IS_ANOMALY THEN 1 ELSE 0 END)::FLOAT / COUNT(*) * 100, 2) AS ANOMALY_RATE_PCT
+FROM SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_RESULTS;
+
+
+-- ┌──────────────────────────────────────────────────────────────────┐
+-- │ TILE 3: RECORDS SCORED                                          │
+-- │ >> Chart type: SCORECARD                                        │
+-- │ >> Click Chart >> Scorecard >> Column: TOTAL_RECORDS_SCORED      │
+-- └──────────────────────────────────────────────────────────────────┘
+SELECT
+    COUNT(*) AS TOTAL_RECORDS_SCORED
+FROM SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_RESULTS;
+
+
+-- ┌──────────────────────────────────────────────────────────────────┐
+-- │ TILE 4: BATCHES COMPLETED                                       │
+-- │ >> Chart type: SCORECARD                                        │
+-- │ >> Click Chart >> Scorecard >> Column: BATCHES_COMPLETED         │
+-- └──────────────────────────────────────────────────────────────────┘
+SELECT
+    COUNT(DISTINCT BATCH_ID) AS BATCHES_COMPLETED
+FROM SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_RESULTS;
+
+
+-- ┌──────────────────────────────────────────────────────────────────┐
+-- │ TILE 5: HEALTH SCORE TIMELINE WITH ANOMALIES (LINE CHART)       │
+-- │ >> Chart type: LINE                                             │
+-- │ >> Click Chart >> Line                                          │
+-- │ >> Data: X-Axis = HOUR_BUCKET (bucket: None)                    │
+-- │          Y-Axis = AVG_HEALTH_SCORE                              │
+-- │          Add column: ANOMALY_RATE_PCT                           │
+-- └──────────────────────────────────────────────────────────────────┘
+SELECT
+    DATE_TRUNC('HOUR', TS) AS HOUR_BUCKET,
+    ROUND(AVG(HEALTH_SCORE), 4) AS AVG_HEALTH_SCORE,
+    ROUND(SUM(CASE WHEN IS_ANOMALY THEN 1 ELSE 0 END)::FLOAT / COUNT(*) * 100, 2) AS ANOMALY_RATE_PCT
+FROM SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_RESULTS
+GROUP BY DATE_TRUNC('HOUR', TS)
+ORDER BY HOUR_BUCKET;
+
+
+-- ┌──────────────────────────────────────────────────────────────────┐
+-- │ TILE 6: ANOMALY SCATTER — HEALTH vs VIBRATION (SCATTERPLOT)     │
+-- │ >> Chart type: SCATTERPLOT                                      │
+-- │ >> Click Chart >> Scatterplot                                   │
+-- │ >> X-Axis = HEALTH_SCORE, Y-Axis = RMS_VELOCITY                │
+-- │    Color/Series = STATUS (ANOMALY=red, NORMAL=blue)             │
+-- └──────────────────────────────────────────────────────────────────┘
+SELECT
+    HEALTH_SCORE,
+    RMS_VELOCITY,
+    CASE WHEN IS_ANOMALY THEN 'ANOMALY' ELSE 'NORMAL' END AS STATUS
+FROM SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_RESULTS;
+
+
+-- ┌──────────────────────────────────────────────────────────────────┐
+-- │ TILE 7: ANOMALY COUNT BY MACHINE (BAR CHART)                    │
+-- │ >> Chart type: BAR                                              │
+-- │ >> Click Chart >> Bar                                           │
+-- │ >> Data: X-Axis = MACHINE_ID, Y-Axis = ANOMALY_COUNT           │
+-- │          Series/Color = CRITICALITY                             │
+-- └──────────────────────────────────────────────────────────────────┘
+SELECT
+    MACHINE_ID,
+    CRITICALITY,
+    SUM(CASE WHEN IS_ANOMALY THEN 1 ELSE 0 END) AS ANOMALY_COUNT
+FROM SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_RESULTS
+GROUP BY MACHINE_ID, CRITICALITY
+ORDER BY ANOMALY_COUNT DESC;
+
+
+-- ┌──────────────────────────────────────────────────────────────────┐
+-- │ TILE 8: ANOMALIES BY CRITICALITY LEVEL (BAR CHART)              │
+-- │ >> Chart type: BAR                                              │
+-- │ >> Click Chart >> Bar                                           │
+-- │ >> Data: X-Axis = CRITICALITY, Y-Axis = ANOMALY_COUNT          │
+-- └──────────────────────────────────────────────────────────────────┘
+SELECT
+    CRITICALITY,
+    SUM(CASE WHEN IS_ANOMALY THEN 1 ELSE 0 END) AS ANOMALY_COUNT
+FROM SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_RESULTS
+GROUP BY CRITICALITY
+ORDER BY ANOMALY_COUNT DESC;
+
+
+-- ┌──────────────────────────────────────────────────────────────────┐
+-- │ TILE 9: ZONE x MACHINE TYPE HEATMAP (HEAT GRID)                │
+-- │ >> Chart type: HEAT GRID                                        │
+-- │ >> Click Chart >> Heat grid                                     │
+-- │ >> Rows = LOCATION_ZONE, Columns = MACHINE_TYPE                 │
+-- │    Values = ANOMALY_RATE_PCT                                    │
+-- └──────────────────────────────────────────────────────────────────┘
+SELECT
+    LOCATION_ZONE,
+    MACHINE_TYPE,
+    ROUND(SUM(CASE WHEN IS_ANOMALY THEN 1 ELSE 0 END)::FLOAT / COUNT(*) * 100, 2) AS ANOMALY_RATE_PCT
+FROM SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_RESULTS
+GROUP BY LOCATION_ZONE, MACHINE_TYPE
+ORDER BY LOCATION_ZONE, MACHINE_TYPE;
+
+
+-- ┌──────────────────────────────────────────────────────────────────┐
+-- │ TILE 10: HOURLY ANOMALY vs NORMAL TREND (BAR CHART - STACKED)   │
+-- │ >> Chart type: BAR                                              │
+-- │ >> Click Chart >> Bar                                           │
+-- │ >> Data: X-Axis = HOUR_BUCKET, Y-Axis = RECORD_COUNT           │
+-- │          Series/Color = STATUS                                  │
+-- │ >> Appearance: Stacking = Stacked                               │
+-- └──────────────────────────────────────────────────────────────────┘
+SELECT
+    DATE_TRUNC('HOUR', TS) AS HOUR_BUCKET,
+    CASE WHEN IS_ANOMALY THEN 'ANOMALY' ELSE 'NORMAL' END AS STATUS,
+    COUNT(*) AS RECORD_COUNT
+FROM SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_RESULTS
+GROUP BY DATE_TRUNC('HOUR', TS), IS_ANOMALY
+ORDER BY HOUR_BUCKET;
+
+
+-- ┌──────────────────────────────────────────────────────────────────┐
+-- │ TILE 11: ANOMALY SCATTER — TEMP vs CURRENT (SCATTERPLOT)        │
+-- │ >> Chart type: SCATTERPLOT                                      │
+-- │ >> Click Chart >> Scatterplot                                   │
+-- │ >> X-Axis = SPINDLE_TEMP, Y-Axis = CURRENT_DRAW_AMPS           │
+-- │    Color/Series = STATUS                                        │
+-- └──────────────────────────────────────────────────────────────────┘
+SELECT
+    SPINDLE_TEMP,
+    CURRENT_DRAW_AMPS,
+    CASE WHEN IS_ANOMALY THEN 'ANOMALY' ELSE 'NORMAL' END AS STATUS
+FROM SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_RESULTS;
+
+
+-- ┌──────────────────────────────────────────────────────────────────┐
+-- │ TILE 12: BATCH ANOMALY TREND (LINE CHART)                       │
+-- │ >> Chart type: LINE                                             │
+-- │ >> Click Chart >> Line                                          │
+-- │ >> Data: X-Axis = BATCH_TIMESTAMP, Y-Axis = ANOMALIES_FOUND    │
+-- └──────────────────────────────────────────────────────────────────┘
+SELECT
+    BATCH_TIMESTAMP,
+    ANOMALIES_FOUND,
+    ROUND(ANOMALY_RATE * 100, 2) AS ANOMALY_RATE_PCT
+FROM SENTINEL_OPS_DB.DASHBOARD_OPS.BATCH_TRACKING
+WHERE STATUS = 'SUCCESS'
+ORDER BY BATCH_TIMESTAMP;
+
+
+-- ┌──────────────────────────────────────────────────────────────────┐
+-- │ TILE 13: SENSOR COMPARISON — ANOMALY vs NORMAL (BAR CHART)      │
+-- │ >> Chart type: BAR                                              │
+-- │ >> Click Chart >> Bar                                           │
+-- │ >> Data: X-Axis = SENSOR_NAME, Y-Axis = AVG_VALUE              │
+-- │          Series/Color = STATUS                                  │
+-- │ >> Appearance: Orientation = Horizontal, Grouping = Grouped     │
+-- └──────────────────────────────────────────────────────────────────┘
+SELECT SENSOR_NAME, STATUS, AVG_VALUE FROM (
+    SELECT 'RMS Velocity' AS SENSOR_NAME, CASE WHEN IS_ANOMALY THEN 'ANOMALY' ELSE 'NORMAL' END AS STATUS, ROUND(AVG(RMS_VELOCITY), 2) AS AVG_VALUE FROM SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_RESULTS GROUP BY IS_ANOMALY
+    UNION ALL
+    SELECT 'Spindle Temp', CASE WHEN IS_ANOMALY THEN 'ANOMALY' ELSE 'NORMAL' END, ROUND(AVG(SPINDLE_TEMP), 2) FROM SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_RESULTS GROUP BY IS_ANOMALY
+    UNION ALL
+    SELECT 'Bearing Temp', CASE WHEN IS_ANOMALY THEN 'ANOMALY' ELSE 'NORMAL' END, ROUND(AVG(BEARING_TEMP), 2) FROM SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_RESULTS GROUP BY IS_ANOMALY
+    UNION ALL
+    SELECT 'Current Draw', CASE WHEN IS_ANOMALY THEN 'ANOMALY' ELSE 'NORMAL' END, ROUND(AVG(CURRENT_DRAW_AMPS), 2) FROM SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_RESULTS GROUP BY IS_ANOMALY
+    UNION ALL
+    SELECT 'Pressure', CASE WHEN IS_ANOMALY THEN 'ANOMALY' ELSE 'NORMAL' END, ROUND(AVG(SYSTEM_PRESSURE_BAR), 2) FROM SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_RESULTS GROUP BY IS_ANOMALY
+    UNION ALL
+    SELECT 'Health Score', CASE WHEN IS_ANOMALY THEN 'ANOMALY' ELSE 'NORMAL' END, ROUND(AVG(HEALTH_SCORE), 4) FROM SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_RESULTS GROUP BY IS_ANOMALY
+) X
+ORDER BY SENSOR_NAME, STATUS;
+
+
+-- =============================================================================
+-- SECTION 4: TASK MANAGEMENT
+-- =============================================================================
+
+-- Check task status
+SHOW TASKS IN SCHEMA SENTINEL_OPS_DB.DASHBOARD_OPS;
+
+-- View task execution history
+SELECT *
+FROM TABLE(INFORMATION_SCHEMA.TASK_HISTORY(
+    TASK_NAME => 'ANOMALY_DETECTION_TASK',
+    SCHEDULED_TIME_RANGE_START => DATEADD('HOUR', -1, CURRENT_TIMESTAMP())
+))
+ORDER BY SCHEDULED_TIME DESC;
+
+-- To pause the task:
+-- ALTER TASK SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_TASK SUSPEND;
+
+-- To resume the task:
+-- ALTER TASK SENTINEL_OPS_DB.DASHBOARD_OPS.ANOMALY_DETECTION_TASK RESUME;
